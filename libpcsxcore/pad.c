@@ -611,6 +611,12 @@ int padFreeze(void *f, int Mode)
 	return 0;
 }
 
+// the DualShock's mode (1 analog, 0 digital), for a frontend that maps the stick to the d-pad in digital mode
+int padAnalogMode(unsigned int index)
+{
+	return index < sizeof(g.pads) / sizeof(g.pads[0]) ? g.pads[index].ds.padMode : 0;
+}
+
 int padToggleAnalog(unsigned int index)
 {
 	int r = -1;
