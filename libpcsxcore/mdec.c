@@ -453,6 +453,125 @@ static void yuv2rgb24(int *blk, u8 *image) {
 	}
 }
 
+#define SIZE_OF_24B_BLOCK (16*16*3)
+#define SIZE_OF_16B_BLOCK (16*16*2)
+// the decoding of one DMA1 (output) transfer: the macroblocks into RAM
+static void mdec_decode(u8 *image, int size)
+{
+	int blk[DSIZE2 * 6];
+	if (mdec.reg0 & MDEC0_RGB24) {
+		/* 16 bits decoding
+		 * block are 16 px * 16 px, each px are 2 byte
+		 */
+
+		/* there is some partial block pending ? */
+		if(mdec.block_buffer_pos != 0) {
+			int n = mdec.block_buffer - mdec.block_buffer_pos + SIZE_OF_16B_BLOCK;
+			/* TODO: check if partial block do not  larger than size */
+			memcpy(image, mdec.block_buffer_pos, n);
+			image += n;
+			size -= n;
+			mdec.block_buffer_pos = 0;
+		}
+
+		while(size >= SIZE_OF_16B_BLOCK) {
+			mdec.rl = rl2blk(blk, mdec.rl);
+			yuv2rgb15(blk, (u16 *)image);
+			image += SIZE_OF_16B_BLOCK;
+			size -= SIZE_OF_16B_BLOCK;
+		}
+
+		if(size != 0) {
+			mdec.rl = rl2blk(blk, mdec.rl);
+			yuv2rgb15(blk, (u16 *)mdec.block_buffer);
+			memcpy(image, mdec.block_buffer, size);
+			mdec.block_buffer_pos = mdec.block_buffer + size;
+		}
+
+	} else {
+		/* 24 bits decoding
+		 * block are 16 px * 16 px, each px are 3 byte
+		 */
+
+		/* there is some partial block pending ? */
+		if(mdec.block_buffer_pos != 0) {
+			int n = mdec.block_buffer - mdec.block_buffer_pos + SIZE_OF_24B_BLOCK;
+			/* TODO: check if partial block do not  larger than size */
+			memcpy(image, mdec.block_buffer_pos, n);
+			image += n;
+			size -= n;
+			mdec.block_buffer_pos = 0;
+		}
+
+		while(size >= SIZE_OF_24B_BLOCK) {
+			mdec.rl = rl2blk(blk, mdec.rl);
+			yuv2rgb24(blk, image);
+			image += SIZE_OF_24B_BLOCK;
+			size -= SIZE_OF_24B_BLOCK;
+		}
+
+		if(size != 0) {
+			mdec.rl = rl2blk(blk, mdec.rl);
+			yuv2rgb24(blk, mdec.block_buffer);
+			memcpy(image, mdec.block_buffer, size);
+			mdec.block_buffer_pos = mdec.block_buffer + size;
+		}
+	}
+	if (size < 0)
+		log_unhandled("mdec: bork\n");
+}
+
+// PS1 Vita: the decoding runs on another core while the emulated CPU goes on: the result is only due when the DMA ends
+// (mdec1Interrupt), every MDEC access waits for it first. FF9's videos: ~1.7 ms a frame off the main core
+#ifdef VITA
+#include <psp2/kernel/threadmgr.h>
+static volatile int mdt_busy;
+static SceUID mdt_sema = -1, mdt_thread = -1;
+static u8 *mdt_image;
+static int mdt_size;
+static int mdt_main(SceSize args, void *argp)
+{
+	(void)args; (void)argp;
+	for (;;) {
+		if (sceKernelWaitSema(mdt_sema, 1, NULL) < 0)
+			return 0;
+		mdec_decode(mdt_image, mdt_size);
+		__sync_synchronize();
+		mdt_busy = 0;
+	}
+	return 0;
+}
+static void mdec_wait(void)
+{
+	while (mdt_busy)
+		;
+	__sync_synchronize();
+}
+static int mdec_start(u8 *image, int size)
+{
+	if (mdt_thread < 0) {
+		static int failed;
+		if (failed)
+			return 0;
+		mdt_sema = sceKernelCreateSema("ps1v_mdec", 0, 0, 1, NULL);
+		mdt_thread = mdt_sema < 0 ? -1 : sceKernelCreateThread("ps1v_mdec", mdt_main, 0x10000100 - 4, 0x10000, 0, SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2, NULL);
+		if (mdt_thread < 0 || sceKernelStartThread(mdt_thread, 0, NULL) < 0) {
+			failed = 1; mdt_thread = -1;
+			return 0;
+		}
+	}
+	mdt_image = image;
+	mdt_size = size;
+	__sync_synchronize();
+	mdt_busy = 1;
+	sceKernelSignalSema(mdt_sema, 1);
+	return 1;
+}
+#else
+static void mdec_wait(void) {}
+static int mdec_start(u8 *image, int size) { (void)image; (void)size; return 0; }
+#endif
+
 void mdecInit(void) {
 	memset(&mdec, 0, sizeof(mdec));
 	memset(iq_y, 0, sizeof(iq_y));
@@ -462,6 +581,7 @@ void mdecInit(void) {
 
 // command register
 void mdecWrite0(u32 data) {
+	mdec_wait();
 	mdec.reg0 = data;
 }
 
@@ -471,6 +591,7 @@ u32 mdecRead0(void) {
 
 // status register
 void mdecWrite1(u32 data) {
+	mdec_wait();
 	if (data & MDEC1_RESET) { // mdec reset
 		mdec.reg0 = 0;
 		mdec.reg1 = 0;
@@ -485,6 +606,7 @@ u32 mdecRead1(void) {
 }
 
 void psxDma0(u32 adr, u32 bcr, u32 chcr) {
+	mdec_wait();
 	u32 cmd = mdec.reg0, words_max = 0;
 	const void *mem;
 	int size;
@@ -559,12 +681,10 @@ void mdec0Interrupt()
 	}
 }
 
-#define SIZE_OF_24B_BLOCK (16*16*3)
-#define SIZE_OF_16B_BLOCK (16*16*2)
 
 void psxDma1(u32 adr, u32 bcr, u32 chcr) {
+	mdec_wait();
 	u32 words, words_max = 0;
-	int blk[DSIZE2 * 6];
 	u8 * image;
 	int size;
 
@@ -594,66 +714,8 @@ void psxDma1(u32 adr, u32 bcr, u32 chcr) {
 		return;
 	}
 
-	if (mdec.reg0 & MDEC0_RGB24) {
-		/* 16 bits decoding
-		 * block are 16 px * 16 px, each px are 2 byte
-		 */
-
-		/* there is some partial block pending ? */
-		if(mdec.block_buffer_pos != 0) {
-			int n = mdec.block_buffer - mdec.block_buffer_pos + SIZE_OF_16B_BLOCK;
-			/* TODO: check if partial block do not  larger than size */
-			memcpy(image, mdec.block_buffer_pos, n);
-			image += n;
-			size -= n;
-			mdec.block_buffer_pos = 0;
-		}
-
-		while(size >= SIZE_OF_16B_BLOCK) {
-			mdec.rl = rl2blk(blk, mdec.rl);
-			yuv2rgb15(blk, (u16 *)image);
-			image += SIZE_OF_16B_BLOCK;
-			size -= SIZE_OF_16B_BLOCK;
-		}
-
-		if(size != 0) {
-			mdec.rl = rl2blk(blk, mdec.rl);
-			yuv2rgb15(blk, (u16 *)mdec.block_buffer);
-			memcpy(image, mdec.block_buffer, size);
-			mdec.block_buffer_pos = mdec.block_buffer + size;
-		}
-
-	} else {
-		/* 24 bits decoding
-		 * block are 16 px * 16 px, each px are 3 byte
-		 */
-
-		/* there is some partial block pending ? */
-		if(mdec.block_buffer_pos != 0) {
-			int n = mdec.block_buffer - mdec.block_buffer_pos + SIZE_OF_24B_BLOCK;
-			/* TODO: check if partial block do not  larger than size */
-			memcpy(image, mdec.block_buffer_pos, n);
-			image += n;
-			size -= n;
-			mdec.block_buffer_pos = 0;
-		}
-
-		while(size >= SIZE_OF_24B_BLOCK) {
-			mdec.rl = rl2blk(blk, mdec.rl);
-			yuv2rgb24(blk, image);
-			image += SIZE_OF_24B_BLOCK;
-			size -= SIZE_OF_24B_BLOCK;
-		}
-
-		if(size != 0) {
-			mdec.rl = rl2blk(blk, mdec.rl);
-			yuv2rgb24(blk, mdec.block_buffer);
-			memcpy(image, mdec.block_buffer, size);
-			mdec.block_buffer_pos = mdec.block_buffer + size;
-		}
-	}
-	if (size < 0)
-		log_unhandled("mdec: bork\n");
+	if (!mdec_start(image, size))
+		mdec_decode(image, size);
 	
 	/* define the power of mdec */
 	set_event(PSXINT_MDECOUTDMA, words * MDEC_BIAS + MDEC_DELAY);
@@ -662,6 +724,7 @@ void psxDma1(u32 adr, u32 bcr, u32 chcr) {
 }
 
 void mdec1Interrupt() {
+	mdec_wait();
 	/* Author : gschwind
 	 *
 	 * in that case we have done all decoding stuff
@@ -705,6 +768,7 @@ void mdec1Interrupt() {
 }
 
 int mdecFreeze(void *f, int Mode) {
+	mdec_wait();
 	u8 *base = (u8 *)psxRegs.ptrs.psxM;
 	u32 v;
 
