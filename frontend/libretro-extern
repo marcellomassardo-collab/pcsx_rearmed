@@ -23,3 +23,9 @@ retro_set_input_state
 retro_set_video_refresh
 retro_unload_game
 retro_unserialize
+ps1v_widescreen
+gpu
+cmd_lengths
+CdromId
+ps1v_pmem
+ps1v_pgxp_swc2

@@ -665,6 +665,15 @@ int do_vram_copy(uint16_t *vram, const uint32_t *ex_regs, const uint32_t *params
   uint16_t lbuf[128];
   uint32_t x, y;
 
+#ifdef GPU_GXM
+  // PS1 Vita: the copy happens in the GPU's VRAM (the CPU copy here is out of date for anything drawn)
+  {
+    extern void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h, int msb);
+    renderer_vram_copy(sx, sy, dx, dy, w, h, msb != 0);
+    (void)lbuf; (void)x; (void)y; (void)vram;
+    return 4;
+  }
+#endif
   renderer_flush_queues();
 
   if (unlikely((sx < dx && dx < sx + w) || sx + w > 1024 || dx + w > 1024 || msb))

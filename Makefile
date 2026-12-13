@@ -290,6 +290,10 @@ $(OBJDIR)/frontend/menu.o $(OBJDIR)/frontend/plugin_lib.o: CFLAGS += -DBUILTIN_G
  $(OBJDIR)/plugins/gpu_neon/psx_gpu/psx_gpu_simd.o: CFLAGS += -DSIMD_BUILD $(CFLAGS_GPU_SIMD)
  endif
 endif
+# PS1 Vita: the renderer is in the app (GXM, renderer_* and ps1v_gpu_flip resolved at the final link)
+ifeq "$(BUILTIN_GPU)" "gxm"
+CFLAGS += -DGPU_GXM
+endif
 ifeq "$(BUILTIN_GPU)" "peops"
 CFLAGS += -DGPU_PEOPS
 # note: code is not safe for strict-aliasing? (Castlevania problems)

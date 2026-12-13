@@ -933,6 +933,7 @@ static void emit_set_if_carry32(int rs1, int rs2, int rt)
   emit_cmovb_imm(1,rt);
 }
 
+extern int ps1v_widescreen;
 static int can_jump_or_call(const void *a)
 {
   intptr_t offset = (u_char *)a - out - 8;
@@ -2070,7 +2071,7 @@ static void c2op_assemble(struct compile_state *st, int i, const struct regstat 
       }
 #endif // HAVE_ARMV5
       case GTEOP_RTPS:
-        if (shift && !lm) {
+        if (0 && shift && !lm && !ps1v_widescreen) { // (PS1 Vita: the C version, it records the exact vertices)
 #if defined(__ARM_NEON__)
           handler = need_flags ? gteRTPS_sf1lm0_neon : gteRTPS_sf1lm0_nf_neon;
 #elif defined(HAVE_ARMV5)
@@ -2079,7 +2080,7 @@ static void c2op_assemble(struct compile_state *st, int i, const struct regstat 
         }
         goto do_handler;
       case GTEOP_RTPT:
-        if (shift && !lm) {
+        if (0 && shift && !lm && !ps1v_widescreen) { // (PS1 Vita: the C version, it records the exact vertices)
 #if defined(__ARM_NEON__)
           handler = need_flags ? gteRTPT_sf1lm0_neon : gteRTPT_sf1lm0_nf_neon;
 #elif defined(HAVE_ARMV5)

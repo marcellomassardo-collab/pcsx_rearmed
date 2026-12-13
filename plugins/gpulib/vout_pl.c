@@ -71,6 +71,11 @@ static void check_mode_change(struct psx_gpu *gpu, int force)
   }
 }
 
+#ifdef GPU_GXM
+// PS1 Vita: 15-bit frames are shown straight from the GPU's copy of VRAM (the app draws them)
+extern void ps1v_gpu_flip(int src_x, int src_y, int x, int y, int w, int h, int hres, int vres);
+#endif
+
 int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 {
   int bpp = (gpu->status & PSX_GPU_STATUS_RGB24) ? 24 : 16;
@@ -94,6 +99,18 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
     return 0;
 
   check_mode_change(gpu, 0);
+#ifdef GPU_GXM
+  if (bpp == 16) {
+    ps1v_gpu_flip(src_x + src_x2, src_y, x, y, w, h, gpu->screen.hres, gpu->screen.vres);
+    gpu->state.dims_changed = 0;
+    return 1;
+  }
+  {
+    // 24-bit frames (videos) are read from gpulib's VRAM copy: bring the shown area back from the GPU first
+    extern void ps1v_gpu_sync(int x, int y, int w, int h);
+    ps1v_gpu_sync(src_x, src_y, (w + src_x2) * 3 / 2 + 2, h);
+  }
+#endif
   if (gpu->state.enhancement_active) {
     if (!gpu->state.enhancement_was_active)
       return 0; // buffer not ready yet

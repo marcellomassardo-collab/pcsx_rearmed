@@ -156,6 +156,73 @@
 #define gteGFC (((s32 *)regs->CP2C.r)[22])
 #define gteBFC (((s32 *)regs->CP2C.r)[23])
 #define gteOFX (((s32 *)regs->CP2C.r)[24])
+// PS1 Vita: widescreen hack. 1 = screen X of projected points (RTPS/RTPT) squeezed to 3/4 around the centre, the picture
+// is then shown 16:9 (the world gets wider, not stretched). The dynarec uses these C versions while it is on.
+#ifndef FLAGLESS
+int ps1v_widescreen = 0;
+#else
+extern int ps1v_widescreen;
+#endif
+#define WS(x) (ps1v_widescreen ? ((x) * 3) >> 2 : (x))
+
+// PS1 Vita: exact projected vertices (position with fractions + depth), keyed by the screen word the GTE writes (SXY);
+// the GPU renderer (app, gpu_gxm.c) looks the polygon vertices up there: perspective-correct textures, steadier geometry
+typedef struct { u32 key, frame; float x, y, z; } PS1VPgxp;
+extern PS1VPgxp ps1v_pgxp[16384];
+extern u32 ps1v_pgxp_frame;
+// the exact values of the three screen registers SXY0-2 (same order), for the store to memory (ps1v_pgxp_swc2)
+typedef struct { u32 word; int ok; float x, y, z; } PS1VFifo;
+extern PS1VFifo ps1v_fifo[3];
+#ifndef FLAGLESS
+// PGXP memory mode (here and not in the app: the dynarec calls it from ARM code, the app is Thumb)
+typedef struct { u32 addr, word, frame; float x, y, z; } PS1VMem;
+PS1VMem ps1v_pmem[65536];
+void ps1v_pgxp_swc2(u32 addr, u32 copr)
+{
+	const PS1VFifo *f = &ps1v_fifo[copr == 15 ? 2 : copr - 12];
+	if (!f->ok)
+		return;
+	addr &= 0x1ffffc;
+	PS1VMem *e = &ps1v_pmem[(addr >> 2) & 65535];
+	e->addr = addr;
+	e->word = f->word;
+	e->frame = ps1v_pgxp_frame;
+	e->x = f->x;
+	e->y = f->y;
+	e->z = f->z;
+}
+#endif
+// slot: 0-2 written directly (RTPT), -1 pushed (RTPS)
+static inline void pgxp_put(int slot, int sx, int sy, s32 ir1, s32 ir2, s64 mac3, int shift, u32 h, s32 ofx, s32 ofy)
+{
+	if (slot < 0) {
+		ps1v_fifo[0] = ps1v_fifo[1];
+		ps1v_fifo[1] = ps1v_fifo[2];
+		slot = 2;
+	}
+	PS1VFifo *f = &ps1v_fifo[slot];
+	const u32 key = (u32)(u16)sx | (u32)sy << 16;
+	f->word = key;
+	f->ok = 0;
+	const float z = shift ? (float)mac3 : (float)mac3 * (1.0f / 4096.0f);
+	if (!(z >= 1.0f) || (float)h >= z * 2.0f)
+		return; // (the GTE saturates there: no exact value)
+	const float k = (float)h / z;
+	float x = (float)ofx * (1.0f / 65536.0f) + (float)ir1 * k * (ps1v_widescreen ? 0.75f : 1.0f);
+	float y = (float)ofy * (1.0f / 65536.0f) + (float)ir2 * k;
+	if (x < sx - 0.01f || x > sx + 1.01f || y < sy - 0.01f || y > sy + 1.01f)
+		return; // clamped by the GTE
+	f->ok = 1;
+	f->x = x;
+	f->y = y;
+	f->z = z;
+	PS1VPgxp *e = &ps1v_pgxp[(key * 2654435761u) >> 18];
+	e->key = key;
+	e->frame = ps1v_pgxp_frame;
+	e->x = x;
+	e->y = y;
+	e->z = z;
+}
 #define gteOFY (((s32 *)regs->CP2C.r)[25])
 // senquack - gteH register is u16, not s16, and used in GTE that way.
 //  HOWEVER when read back by CPU using CFC2, it will be incorrectly
@@ -592,8 +659,10 @@ static inline force_inline void gteRTPS(psxCP2Regs *regs, int shift, int lm)
 	gteSXY0 = gteSXY1;
 	gteSXY1 = gteSXY2;
 
-	gteSX2 = limG1(&flags, mac0flags(&flags, gteOFX + (s64)gteIR1 * quotient) >> 16);
+	gteSX2 = limG1(&flags, mac0flags(&flags, gteOFX + WS((s64)gteIR1 * quotient)) >> 16);
 	gteSY2 = limG2(&flags, mac0flags(&flags, gteOFY + (s64)gteIR2 * quotient) >> 16);
+
+	pgxp_put(-1, gteSX2, gteSY2, gteIR1, gteIR2, mac3, shift, gteH, gteOFX, gteOFY);
 
 	gteMAC0 = mac0 = mac0flags(&flags, gteDQB + (s64)gteDQA * quotient);
 	gteIR0 = limH(&flags, mac0 >> 12);
@@ -628,8 +697,9 @@ static inline force_inline void gteRTPT(psxCP2Regs *regs, int shift, int lm)
 		sz3 = limD(&flags, sz3);
 		quotient = divide(&flags, h, sz3);
 		fSZ(v) = sz3;
-		fSX(v) = limG1(&flags, mac0flags(&flags, gteOFX + (s64)ir1 * quotient) >> 16);
+		fSX(v) = limG1(&flags, mac0flags(&flags, gteOFX + WS((s64)ir1 * quotient)) >> 16);
 		fSY(v) = limG2(&flags, mac0flags(&flags, gteOFY + (s64)ir2 * quotient) >> 16);
+		pgxp_put(v, fSX(v), fSY(v), ir1, ir2, mac3, shift, h, gteOFX, gteOFY);
 	}
 
 	gteMAC1 = mac1;

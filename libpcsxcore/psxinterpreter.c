@@ -1062,7 +1062,10 @@ OP(gteLWC2e_stall) {
 }
 
 OP(gteSWC2) {
+	extern void ps1v_pgxp_swc2(u32 addr, u32 copr);
 	psxMemWrite32(regs_, _oB_, MFC2(&regs_->CP2, _Rt_));
+	if (_Rt_ >= 12 && _Rt_ <= 15)
+		ps1v_pgxp_swc2(_oB_, _Rt_);
 }
 
 OP(gteSWC2_stall) {

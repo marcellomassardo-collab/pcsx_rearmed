@@ -3673,6 +3673,28 @@ static void do_store_smc_check(struct compile_state *st, int i,
     addr_hr, imm_min, imm_max, i);
 }
 
+// PS1 Vita (PGXP): a SW whose register was loaded from a GTE screen register (MFC2 SXY0-2/SXYP) earlier in this
+// block, with no other write to it on the way: the game stores a vertex through a CPU register (FF9 does).
+// The copr, or -1
+static int ps1v_mfc2_src(const struct compile_state *st, int i)
+{
+  const int r = dops[i].rs2;
+  if (!r)
+    return -1;
+  for (int j = i - 1; j >= 0 && j >= i - 48; j--) {
+    if (dops[j + 1].bt || dops[j].is_jump)
+      return -1; // (other paths join here)
+    if (dops[j].rt1 == r || dops[j].rt2 == r) {
+      if (dops[j].itype == COP2 && dops[j].opcode2 == 0) {
+        const u_int copr = (st->source[j] >> 11) & 0x1f;
+        return copr >= 12 && copr <= 15 ? (int)copr : -1;
+      }
+      return -1;
+    }
+  }
+  return -1;
+}
+
 static void store_assemble(struct compile_state *st, int i,
   const struct regstat *i_regs, int ccadj_)
 {
@@ -3740,6 +3762,22 @@ static void store_assemble(struct compile_state *st, int i,
     }
     if (!c || is_ram_addr(saddr_const))
       do_store_smc_check(st, i, i_regs, reglist, addr_hr);
+  }
+  {
+    extern int ps1v_pgxp_mem;
+    int cp;
+    if (ps1v_pgxp_mem && dops[i].opcode == 0x2B && (!c || is_ram_addr(saddr_const))
+        && (cp = ps1v_mfc2_src(st, i)) >= 0) {
+      extern void ps1v_pgxp_swc2(u32 addr, u32 copr);
+      save_regs(reglist);
+      if (c)
+        emit_movimm(saddr_const, 0);
+      else if (addr_hr != 0)
+        emit_mov(addr_hr, 0);
+      emit_movimm(cp, 1);
+      emit_far_call(ps1v_pgxp_swc2);
+      restore_regs(reglist);
+    }
   }
   // basic current block modification detection...
   // not looking back as that should be in mips cache already
@@ -4332,6 +4370,19 @@ static void c2ls_assemble(struct compile_state *st, int i,
     add_stub_r(type,jaddr2,out,i,ar,i_regs,ccadj_,reglist);
   if (dops[i].opcode == 0x3a && (!c || is_ram_addr(addr_const))) // SWC2
     do_store_smc_check(st, i, i_regs, reglist, ar);
+  extern int ps1v_pgxp_mem;
+  if (ps1v_pgxp_mem && dops[i].opcode == 0x3a && copr >= 12 && copr <= 15 && (!c || is_ram_addr(addr_const))) {
+    // PS1 Vita: a screen vertex stored to memory: the exact position goes with that address (PGXP memory mode)
+    extern void ps1v_pgxp_swc2(u32 addr, u32 copr);
+    save_regs(reglist);
+    if (c)
+      emit_movimm(addr_const, 0);
+    else if (ar != 0)
+      emit_mov(ar, 0);
+    emit_movimm(copr, 1);
+    emit_far_call(ps1v_pgxp_swc2);
+    restore_regs(reglist);
+  }
   if (dops[i].opcode == 0x32) { // LWC2
     host_tempreg_acquire();
     cop2_put_dreg(copr,tl,HOST_TEMPREG);
@@ -6781,7 +6832,7 @@ void new_dynarec_init(void)
 #endif
   arch_init();
   new_dynarec_test();
-  ram_offset = (uintptr_t)psxRegs.ptrs.psxM - 0x80000000;
+  ram_offset = (uintptr_t)psxRegs.ptrs.psxM - 0x80000000; SysPrintf("ndrc %p psxM %p ram_offset %08x\n", (void *)ndrc, psxRegs.ptrs.psxM, (unsigned)ram_offset);
   if (ram_offset != 0)
     SysPrintf("RAM is not directly mapped\n");
   SysPrintf("Mapped (RAM/scrp/ROM/LUTs/TC):\n");

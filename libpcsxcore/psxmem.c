@@ -162,6 +162,7 @@ static int psxMemInitMap(void)
 		return -1;
 	}
 	psxRegs.ptrs.psxM = ptr;
+	{ extern u8 *ps1v_ram; ps1v_ram = ptr; } // (PS1 Vita renderer: the RAM, for the PGXP lookup by address)
 	psxRegs.ptrs.psxP = ptr + 0x200000;
 
 	ptr = psxMap(0x1f800000, 0x10000, 0, MAP_TAG_OTHER);
