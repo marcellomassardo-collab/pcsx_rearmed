@@ -3154,6 +3154,21 @@ static int get_ro_reg(const struct regstat *i_regs, int host_tempreg_free)
   return r;
 }
 
+// can the scratchpad's host address be added with a single insn?
+// (else the access will go the slower stub path)
+static int scratchpad_fastpath_ok(void)
+{
+  uintptr_t h = (uintptr_t)psxRegs.ptrs.psxH;
+#if defined(__arm__)
+  u_int dummy;
+  return genimm(h, &dummy);
+#elif defined(__aarch64__)
+  return h < 0x1000000 && !(h & 0xfff);
+#else
+  return 0;
+#endif
+}
+
 static void *emit_fastpath_cmp_jump(struct compile_state *st, int i,
   const struct regstat *i_regs, int addr, int *offset_reg,
   int *addr_reg_override, int ccadj_)
@@ -3210,6 +3225,15 @@ static void *emit_fastpath_cmp_jump(struct compile_state *st, int i,
       host_tempreg_release();
       jaddr=out;
       emit_jc(0);
+    }
+    else if (scratchpad_fastpath_ok()) {
+      host_tempreg_acquire();
+      emit_xorimm(addr,0x1f800000,HOST_TEMPREG);
+      emit_cmpimm(HOST_TEMPREG,0x1000);
+      jaddr=out;
+      emit_jc(0);
+      emit_addimm_ptr(HOST_TEMPREG, (uintptr_t)psxRegs.ptrs.psxH, HOST_TEMPREG);
+      addr=*addr_reg_override=HOST_TEMPREG;
     }
     else {
       // do the usual RAM check, jump will go to the right handler
@@ -3754,11 +3778,9 @@ static void store_assemble(struct compile_state *st, int i,
 
   if (!inline_slow_io) {
     if (c && !ram80x_io) {
-      inline_writestub(type, i, saddr_const, i_regs->regmap, dops[i].rs2, ccadj_, reglist);
       // the smc check must come after the write (invalidate_range() compares
-      // the written data), but inline_writestub() may have clobbered addr_hr
-      if (is_ram_addr(saddr_const))
-        emit_movimm(saddr_const, addr_hr);
+      // the written data), relies on inline_writestub() preserving addr_hr
+      inline_writestub(type, i, saddr_const, i_regs->regmap, dops[i].rs2, ccadj_, reglist);
     }
     if (!c || is_ram_addr(saddr_const))
       do_store_smc_check(st, i, i_regs, reglist, addr_hr);
@@ -3803,6 +3825,7 @@ static void storelr_assemble(struct compile_state *st, int i,
   const struct regstat *i_regs, int ccadj_)
 {
   int addr = cinfo[i].addr;
+  int a; // addr, or a fastpath override
   int s,tl;
   int offset;
   void *jaddr=0;
@@ -3825,10 +3848,9 @@ static void storelr_assemble(struct compile_state *st, int i,
   assert(tl>=0);
   assert(addr >= 0);
   reglist |= 1u << addr;
+  a = addr;
   if(!c) {
-    emit_cmpimm(addr, RAM_SIZE);
-    jaddr=out;
-    emit_jno(0);
+    jaddr = emit_fastpath_cmp_jump(st, i, i_regs, addr, &offset_reg, &a, ccadj_);
   }
   else
   {
@@ -3836,26 +3858,26 @@ static void storelr_assemble(struct compile_state *st, int i,
       jaddr=out;
       emit_jmp(0);
     }
+    if (ram_offset)
+      offset_reg = get_ro_reg(i_regs, 0);
   }
-  if (ram_offset)
-    offset_reg = get_ro_reg(i_regs, 0);
 
-  emit_testimm(addr,2);
+  emit_testimm(a,2);
   case23=out;
   emit_jne(0);
-  emit_testimm(addr,1);
+  emit_testimm(a,1);
   case1=out;
   emit_jne(0);
   // 0
   if (dops[i].opcode == 0x2A) { // SWL
     // Write msb into least significant byte
     if (dops[i].rs2) emit_rorimm(tl, 24, tl);
-    do_store_byte(addr, tl, offset_reg);
+    do_store_byte(a, tl, offset_reg);
     if (dops[i].rs2) emit_rorimm(tl, 8, tl);
   }
   else if (dops[i].opcode == 0x2E) { // SWR
     // Write entire word
-    do_store_word(addr, 0, tl, offset_reg, 1);
+    do_store_word(a, 0, tl, offset_reg, 1);
   }
   done0 = out;
   emit_jmp(0);
@@ -3864,50 +3886,50 @@ static void storelr_assemble(struct compile_state *st, int i,
   if (dops[i].opcode == 0x2A) { // SWL
     // Write two msb into two least significant bytes
     if (dops[i].rs2) emit_rorimm(tl, 16, tl);
-    do_store_hword(addr, -1, tl, offset_reg, 1);
+    do_store_hword(a, -1, tl, offset_reg, 1);
     if (dops[i].rs2) emit_rorimm(tl, 16, tl);
   }
   else if (dops[i].opcode == 0x2E) { // SWR
     // Write 3 lsb into three most significant bytes
-    do_store_byte(addr, tl, offset_reg);
+    do_store_byte(a, tl, offset_reg);
     if (dops[i].rs2) emit_rorimm(tl, 8, tl);
-    do_store_hword(addr, 1, tl, offset_reg, 1);
+    do_store_hword(a, 1, tl, offset_reg, 1);
     if (dops[i].rs2) emit_rorimm(tl, 24, tl);
   }
   done1=out;
   emit_jmp(0);
   // 2,3
   set_jump_target(case23, out);
-  emit_testimm(addr,1);
+  emit_testimm(a,1);
   case3 = out;
   emit_jne(0);
   // 2
   if (dops[i].opcode==0x2A) { // SWL
     // Write 3 msb into three least significant bytes
     if (dops[i].rs2) emit_rorimm(tl, 8, tl);
-    do_store_hword(addr, -2, tl, offset_reg, 1);
+    do_store_hword(a, -2, tl, offset_reg, 1);
     if (dops[i].rs2) emit_rorimm(tl, 16, tl);
-    do_store_byte(addr, tl, offset_reg);
+    do_store_byte(a, tl, offset_reg);
     if (dops[i].rs2) emit_rorimm(tl, 8, tl);
   }
   else if (dops[i].opcode == 0x2E) { // SWR
     // Write two lsb into two most significant bytes
-    do_store_hword(addr, 0, tl, offset_reg, 1);
+    do_store_hword(a, 0, tl, offset_reg, 1);
   }
   done2 = out;
   emit_jmp(0);
   // 3
   set_jump_target(case3, out);
   if (dops[i].opcode == 0x2A) { // SWL
-    do_store_word(addr, -3, tl, offset_reg, 1);
+    do_store_word(a, -3, tl, offset_reg, 1);
   }
   else if (dops[i].opcode == 0x2E) { // SWR
-    do_store_byte(addr, tl, offset_reg);
+    do_store_byte(a, tl, offset_reg);
   }
   set_jump_target(done0, out);
   set_jump_target(done1, out);
   set_jump_target(done2, out);
-  if (offset_reg == HOST_TEMPREG)
+  if (offset_reg == HOST_TEMPREG || a == HOST_TEMPREG)
     host_tempreg_release();
   if (!c || !ram80x_io)
     add_stub_r(STORELR_STUB,jaddr,out,i,addr,i_regs,ccadj_,reglist);
@@ -4627,6 +4649,13 @@ static void intcall_assemble(struct compile_state *st, int i,
   call_c_cpu_handler(st, i, i_regs, ccadj_, st->start + i*4, 1, execI);
 }
 
+// kseg ram or scratchpad, unlikely to be anything but a pointer
+static int is_likely_base(u_int a)
+{
+  return (a & 0xdf800000) == 0x80000000
+    || (a >> 10) == (0x1f800000 >> 10);
+}
+
 static void speculate_mov(int rs,int rt)
 {
   if (rt != 0) {
@@ -4655,6 +4684,27 @@ static void speculate_register_values(struct compile_state *st, int i)
   smrv_weak=smrv_weak_next;
   switch(dops[i].itype) {
     case ALU:
+      if ((dops[i].opcode2 == 0x20 || dops[i].opcode2 == 0x21 // ADD, ADDU
+           || dops[i].opcode2 == 0x25) // OR
+          && dops[i].rs1 && dops[i].rs2 && dops[i].rt1
+          && ((smrv_strong | smrv_weak) >> dops[i].rs1 & 1)
+          && ((smrv_strong | smrv_weak) >> dops[i].rs2 & 1)) {
+        // base + index, like a scratchpad array: take the sum if it
+        // looks like a pointer, else just guess one of the operands
+        u_int v1 = ndrc_smrv_regs[dops[i].rs1], v2 = ndrc_smrv_regs[dops[i].rs2];
+        u_int v = dops[i].opcode2 == 0x25 ? v1 | v2 : v1 + v2;
+        if (is_likely_base(v) && ((is_likely_base(v1) && v2 < 0x200000)
+                                  || (is_likely_base(v2) && v1 < 0x200000))) {
+          if ((smrv_strong >> dops[i].rs1) & (smrv_strong >> dops[i].rs2) & 1)
+            smrv_strong_next |= 1u << dops[i].rt1;
+          else {
+            smrv_strong_next &= ~(1u << dops[i].rt1);
+            smrv_weak_next |= 1u << dops[i].rt1;
+          }
+          ndrc_smrv_regs[dops[i].rt1] = v;
+          break;
+        }
+      }
       if     ((smrv_strong>>dops[i].rs1)&1) speculate_mov(dops[i].rs1,dops[i].rt1);
       else if((smrv_strong>>dops[i].rs2)&1) speculate_mov(dops[i].rs2,dops[i].rt1);
       else if((smrv_weak>>dops[i].rs1)&1) speculate_mov_weak(dops[i].rs1,dops[i].rt1);
@@ -5922,17 +5972,30 @@ static void rjump_assemble(struct compile_state *st, int i, const struct regstat
 
 static void vsync_hack_assemble(int i, int ld_ofs, int cc)
 {
+  signed char regmap[HOST_REGS];
   int sp = get_reg(branch_regs[i].regmap, 29);
   int ro = get_reg(branch_regs[i].regmap, ROREG);
-  int tmp = get_reg_temp(branch_regs[i].regmap);
   int cycles = CLOCK_ADJUST(9+5) * 16;
   void *t_exit[3], *loop_target, *t_loop_break;
-  int j;
+  int j, tmp;
+
+  // sp and ram_offset may not be allocated if the loop is split over
+  // blocks, load them to temp regs then (not dirty if not allocated)
+  memcpy(regmap, branch_regs[i].regmap, sizeof(regmap));
+  if (sp < 0 && (sp = get_reg_temp(regmap)) >= 0)
+    regmap[sp] = 29;
+  if (ram_offset && ro < 0 && (ro = get_reg_temp(regmap)) >= 0)
+    regmap[ro] = ROREG;
+  tmp = get_reg_temp(regmap);
   if (sp < 0 || (ram_offset && ro < 0) || tmp < 0) {
     //printf("vsync hack r %d %d %d\n", sp, ro, tmp);
     return;
   }
   assem_debug("; vsync hack\n");
+  if (get_reg(branch_regs[i].regmap, 29) < 0)
+    emit_loadreg(29, sp);
+  if (ro >= 0 && get_reg(branch_regs[i].regmap, ROREG) < 0)
+    emit_loadreg(ROREG, ro);
   host_tempreg_acquire();
   emit_cmpimm(cc, -cycles);
   t_exit[0] = out;
@@ -7052,46 +7115,61 @@ static void force_intcall(int i)
   cinfo[i].ba = -1;
 }
 
-static noinline void do_vsync(struct compile_state *st, int i, u32 addr)
+static u32 ram_word(u32 a)
 {
-  // lui a0, x; addiu a0, x; jal puts
-  char *str = NULL;
-  int j, t, jals_cnt = 0;
+  return *(u32 *)((char *)psxRegs.ptrs.psxM + (a & 0x1ffffc));
+}
 
-  str = (char *)psxRegs.ptrs.psxM + (addr & 0x1fffff);
-  if (!str || strncmp(str, "VSync: timeout", 14))
+// PsyQ VSync() timeout loop:
+//  t: lw   x, d(sp)
+//     nop
+//     addiu x, x, -1   (or at t+12 in some compiler variant)
+//     sw   x, d(sp)
+//     ...  lui a0, "VSync: timeout"; addiu a0; jal puts (or jal; addiu) ...
+//     lw   y, <vsync counter>
+//     nop
+//     slt  y, y, z
+//  j: bnez y, t
+// The loop is often split over blocks (depending on where execution
+// first entered it), so only the final branch needs to be in this block,
+// the rest is checked in RAM. See also: psxBiosCheckExe()
+static noinline void find_vsync(struct compile_state *st, int j)
+{
+  u32 b = st->start + j*4, t = cinfo[j].ba, a, w, w2, saddr;
+  const char *str;
+
+  if (!is_ram_addr(t) || t >= b || b - t > 64*4
+      || b - t < 8*4)
     return;
-  // jal clearPad, jal clearRCnt; j return; nop
-  for (j = i+1; j < st->slen; j++) {
-    if (dops[j].itype == SHIFTIMM || dops[j].itype == IMM16 || dops[j].itype == ALU)
+  if ((ram_word(b - 12) >> 26) != 0x23           // lw y, counter
+      || (ram_word(b - 4) & 0xfc00003f) != 0x2a) // slt y, y, z
+    return;
+  w = ram_word(t);
+  if ((w >> 21) != ((0x23 << 5) | 29) || (w & 0xffff) >= 1024) // lw x, d(sp)
+    return;
+  w2 = ram_word(t + 8);
+  if ((w2 >> 26) != 0x09) // other compiler: lw x; lw y; nop; addiu z, y, -1
+    w2 = ram_word(t + 12);
+  if ((w2 >> 26) != 0x09 || (w2 & 0xffff) != 0xffff) // addiu x, x, -1
+    return;
+  for (a = t + 4*4; a < b - 12; a += 4) {
+    if ((ram_word(a) & 0xffff0000) != 0x3c040000) // lui a0, hi
       continue;
-    if (dops[j].opcode == 0x03) {
-      jals_cnt++; continue;
-    }
-    break;
+    w2 = ram_word(a + 4);
+    if ((w2 >> 26) == 0x03) // jal puts; addiu in the delay slot
+      w2 = ram_word(a + 8);
+    if ((w2 & 0xffff0000) != 0x24840000) // addiu a0, a0, lo
+      continue;
+    saddr = (ram_word(a) << 16) + (s16)w2;
+    if (!is_ram_addr(saddr))
+      continue;
+    str = (char *)psxRegs.ptrs.psxM + (saddr & 0x1fffff);
+    if (strncmp(str, "VSync: timeout", 14))
+      continue;
+    SysPrintf("vsync @%08x\n", t);
+    vsync_hack = (j << 16) | (w & 0xffff);
+    return;
   }
-  if (j >= st->slen || jals_cnt != 3 || dops[j++].opcode != 0x02)
-    return;
-  for (; j < st->slen; j++)
-    if (dops[j].itype != SHIFTIMM && dops[j].itype != IMM16)
-      break;
-  if (j >= st->slen || dops[j].opcode != 0x23) // lw x, condition
-    return;
-  j += 2;
-  if (dops[j].opcode != 0 || dops[j].opcode2 != 0x2A) // slt x, y
-    return;
-  if (dops[++j].opcode != 0x05) // bnez x, loop
-    return;
-  t = (cinfo[j].ba - st->start) / 4;
-  if (t < 0 || t >= st->slen)
-    return;
-  // lw x, d(sp)
-  if (dops[t].opcode != 0x23 || dops[t].rs1 != 29 || (u32)cinfo[t].imm >= 1024)
-    return;
-  if (dops[t+2].opcode != 0x09 || cinfo[t+2].imm != -1) // addiu x, -1
-    return;
-  SysPrintf("vsync @%08x\n", st->start + t*4);
-  vsync_hack = (j << 16) | (cinfo[t].imm & 0xffff);
 }
 
 static int apply_hacks(struct compile_state *st)
@@ -7111,18 +7189,12 @@ static int apply_hacks(struct compile_state *st)
       SysPrintf("PE2 hack @%08x\n", st->start + (i+3)*4);
       dops[i + 3].itype = NOP;
     }
-    // see also: psxBiosCheckExe()
-    if (i > 4 && is_ram_addr(st->start) &&
-          dops[i].opcode == 0x0f && dops[i].rt1 == 4 &&            // lui
-        ((dops[i+1].opcode == 0x09 && dops[i+2].opcode == 0x03) || // addiu; jal
-         (dops[i+1].opcode == 0x03 && dops[i+2].opcode == 0x09)) &&
-         (dops[i-1].opcode == 0x05 || dops[i-2].opcode == 0x05))
-    {
-      int a = dops[i+1].opcode == 0x09 ? 1 : 2;
-      u32 addr = (cinfo[i].imm << 16) + (signed short)cinfo[i+a].imm;
-      if (dops[i+a].rt1 == 4 && dops[i+a].rs1 == 4 && is_ram_addr(addr))
-        do_vsync(st, i, addr);
-    }
+  }
+  if (is_ram_addr(st->start)) {
+    for (i = 0; i < st->slen && !vsync_hack; i++)
+      if (dops[i].opcode == 0x05 && dops[i].rs2 == 0 // bnez, backwards
+          && cinfo[i].ba < st->start + i*4)
+        find_vsync(st, i);
   }
   if (st->source[0] == 0x3c05edb8 && st->source[1] == 0x34a58320)
   {
