@@ -167,7 +167,7 @@ extern int ps1v_widescreen;
 
 // PS1 Vita: exact projected vertices (position with fractions + depth), keyed by the screen word the GTE writes (SXY);
 // the GPU renderer (app, gpu_gxm.c) looks the polygon vertices up there: perspective-correct textures, steadier geometry
-typedef struct { u32 key, frame; float x, y, z; } PS1VPgxp;
+typedef struct { u32 key, frame, seq; float x, y, z; } PS1VPgxp; // (seq: the order the GTE made it in)
 extern PS1VPgxp ps1v_pgxp[16384];
 extern u32 ps1v_pgxp_frame;
 // the exact values of the three screen registers SXY0-2 (same order), for the store to memory (ps1v_pgxp_swc2)
@@ -205,20 +205,28 @@ static inline void pgxp_put(int slot, int sx, int sy, s32 ir1, s32 ir2, s64 mac3
 	f->word = key;
 	f->ok = 0;
 	const float z = shift ? (float)mac3 : (float)mac3 * (1.0f / 4096.0f);
-	if (!(z >= 1.0f) || (float)h >= z * 2.0f)
-		return; // (the GTE saturates there: no exact value)
+	if (!(z >= 1.0f) || ir1 <= -0x8000 || ir1 >= 0x7fff || ir2 <= -0x8000 || ir2 >= 0x7fff)
+		return; // (behind the eye, or the GTE saturated the view position: no exact value)
 	const float k = (float)h / z;
 	float x = (float)ofx * (1.0f / 65536.0f) + (float)ir1 * k * (ps1v_widescreen ? 0.75f : 1.0f);
 	float y = (float)ofy * (1.0f / 65536.0f) + (float)ir2 * k;
-	if (x < sx - 0.01f || x > sx + 1.01f || y < sy - 0.01f || y > sy + 1.01f)
-		return; // clamped by the GTE
+	// a vertex far out of the screen (or very near, the divide saturated) comes clamped from the GTE: the exact place
+	// still goes with the store to RAM (each vertex its own address), not in the by-position table (many vertices share a
+	// clamped word there). Big floor polygons with a corner far away had all their vertices whole pixels: they wobbled
+	const int clamped = x < sx - 0.01f || x > sx + 1.01f || y < sy - 0.01f || y > sy + 1.01f;
+	if (clamped && (x < -32768.0f || x > 32768.0f || y < -32768.0f || y > 32768.0f))
+		return;
 	f->ok = 1;
 	f->x = x;
 	f->y = y;
 	f->z = z;
+	if (clamped)
+		return;
 	PS1VPgxp *e = &ps1v_pgxp[(key * 2654435761u) >> 18];
+	static u32 seq;
 	e->key = key;
 	e->frame = ps1v_pgxp_frame;
+	e->seq = ++seq;
 	e->x = x;
 	e->y = y;
 	e->z = z;
