@@ -222,7 +222,18 @@ static inline void pgxp_put(int slot, int sx, int sy, s32 ir1, s32 ir2, s64 mac3
 	f->z = z;
 	if (clamped)
 		return;
-	PS1VPgxp *e = &ps1v_pgxp[(key * 2654435761u) >> 18];
+	// four places for each vertex: its own, a free one (older than the renderer looks at), or the oldest. With one place a
+	// busy scene's vertices wiped each other out: a third of Tekken 3's polygons lost one, and its floor wobbled
+	const u32 at = (key * 2654435761u) >> 18;
+	PS1VPgxp *e = NULL;
+	u32 age = 0;
+	int i;
+	for (i = 0; i < 4; i++) {
+		PS1VPgxp *c = &ps1v_pgxp[(at + i) & 16383];
+		const u32 a = ps1v_pgxp_frame - c->frame;
+		if (c->key == key) { e = c; break; }
+		if (!e || a > age) { e = c; age = a; }
+	}
 	static u32 seq;
 	e->key = key;
 	e->frame = ps1v_pgxp_frame;
