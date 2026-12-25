@@ -1748,7 +1748,8 @@ static bool read_m3u(const char *file)
          disk_label[0] = '\0';
 
          if (line[0] == '/' || line[0] == '\\' ||
-             (line[1] == ':' && (line[2] == '/' || line[2] == '\\')))
+             (line[1] == ':' && (line[2] == '/' || line[2] == '\\')) ||
+             (strchr(line, ':') && strchr(line, ':') < line + 6)) // a Vita device ("ux0:")
             snprintf(name, sizeof(name), "%s", line);
          else
             snprintf(name, sizeof(name), "%s%c%s", base_dir, SLASH, line);
